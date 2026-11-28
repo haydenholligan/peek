@@ -3,14 +3,17 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // Ctrl+G is taken in both Codex and Claude Code (edit prompt in $EDITOR).
@@ -130,6 +133,10 @@ func launch(agent string, args []string) (int, error) {
 	if os.Getenv("TMUX") != "" || os.Getenv("ZELLIJ") != "" {
 		return 0, errors.New("already inside tmux or zellij; add the keybinding from `peek setup` instead")
 	}
+	// Return through the deferred cleanup when the terminal hangs up or the
+	// launcher is terminated, even if the tmux client itself stays alive.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGHUP, syscall.SIGTERM)
+	defer stop()
 	dir, err := os.MkdirTemp("", "peek-")
 	if err != nil {
 		return 0, err
@@ -147,6 +154,9 @@ set -g mouse on
 set -g remain-on-exit on
 set -g remain-on-exit-format ""
 set-hook -g pane-died detach-client
+# If peek itself is killed, tmux must still clean up after its last client.
+# Keep dead panes until peek has read their output and exit status.
+set-hook -g client-detached 'if-shell -F "#{&&:#{==:#{session_attached},0},#{!=:#{pane_dead},1}}" kill-server'
 `), 0o644); err != nil {
 		return 0, err
 	}
@@ -172,7 +182,7 @@ set-hook -g pane-died detach-client
 		return 0, err
 	}
 	if dead, _ := run("display-message", "-p", "-t", "peek", "#{pane_dead}"); dead != "1" {
-		attach := exec.Command("tmux", append(tmux, "attach-session", "-t", "peek")...)
+		attach := exec.CommandContext(ctx, "tmux", append(tmux, "attach-session", "-t", "peek")...)
 		attach.Stdin, attach.Stdout, attach.Stderr = os.Stdin, os.Stdout, os.Stderr
 		if err := attach.Run(); err != nil {
 			return 0, fmt.Errorf("attaching to tmux: %w", err)
